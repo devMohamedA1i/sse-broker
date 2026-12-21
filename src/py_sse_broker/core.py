@@ -3,9 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from collections import deque
 from dataclasses import dataclass
+
+
+def _clean_event_name(name: str) -> str:
+    text = str(name)
+    if any(ch in text for ch in ("\r", "\n", "\x00")):
+        raise ValueError("event name must not contain CR, LF, or NUL")
+    return text
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,7 +24,8 @@ class BrokerEvent:
     timestamp: float = 0.0
 
     def encode(self):
-        lines = [f"id: {self.id}", f"event: {self.event}"]
+        safe_event = str(self.event).replace("\r", "").replace("\n", "").replace("\x00", "")
+        lines = [f"id: {self.id}", f"event: {safe_event}"]
         lines.extend(f"data: {line}" for line in self.data.splitlines() or [""])
         return ("\n".join(lines) + "\n\n").encode()
 
@@ -32,16 +41,20 @@ class Broker:
         self._lock = asyncio.Lock()
 
     async def publish(self, event, data):
+        safe_event = _clean_event_name(event)
         async with self._lock:
-            item = BrokerEvent(self._next_id, str(event), str(data), time.time())
+            item = BrokerEvent(self._next_id, safe_event, str(data), time.time())
             self._next_id += 1
             self._events.append(item)
             for queue in list(self._subscribers):
+                if queue.full():
+                    with contextlib.suppress(asyncio.QueueEmpty):
+                        queue.get_nowait()
                 queue.put_nowait(item)
             return item
 
     def subscribe(self, last_event_id=None):
-        queue = asyncio.Queue()
+        queue = asyncio.Queue(maxsize=max(1000, self.history_size))
         replay = []
         if last_event_id is not None:
             try:
@@ -64,5 +77,6 @@ class Broker:
         if after_id is not None:
             items = [e for e in items if e.id > int(after_id)]
         if limit is not None:
-            items = items[-int(limit) :]
+            lim = int(limit)
+            return [] if lim <= 0 else items[-lim:]
         return items

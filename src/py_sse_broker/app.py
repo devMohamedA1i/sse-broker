@@ -32,7 +32,12 @@ def create_app(broker=None, heartbeat_seconds=15.0):
 
     @app.post("/publish")
     async def publish(payload: PublishRequest):
-        event = await broker.publish(payload.event, payload.data)
+        try:
+            event = await broker.publish(payload.event, payload.data)
+        except ValueError as exc:
+            from fastapi import HTTPException
+
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"id": event.id, "event": event.event}
 
     @app.get("/events")
